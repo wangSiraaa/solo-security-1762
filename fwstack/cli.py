@@ -1,4 +1,4 @@
-"""命令行入口：analyze / deliver / replay / check，全程离线。"""
+"""命令行入口：analyze / deliver / replay / check / retain / cabinet / audit，全程离线。"""
 from __future__ import annotations
 
 import argparse
@@ -6,6 +6,16 @@ import json
 import sys
 
 from .analyzer import analyze
+from .blackbox import (
+    audit_retention,
+    parse_confidentiality,
+    parse_requirements,
+    parse_samples,
+    parse_tickets,
+    run_cabinet,
+    sample_to_dict,
+    select_retention,
+)
 from .deliver import build_config, load_config, save_config, verify_fingerprints
 from .interpreter import ReplayError, replay
 from .model import ISOLATED, SHARED
@@ -113,6 +123,11 @@ def _cmd_replay(args) -> int:
               f"[{rec.state}]")
     print(f"实测栈峰值 {result.peak_bytes}B / 配置容量 {result.capacity_bytes}B；"
           f"回放历时 {result.finished_at}us")
+    if result.samples:
+        print(f"黑匣子具名采样（按完成次序 {len(result.samples)} 份）:")
+        for s in result.samples:
+            print(f"  #{s.number} {s.size}B 完成序号 {s.seq}"
+                  + (f" 部件={s.part}" if s.part else ""))
     if result.violations:
         print("回放违约：")
         for v in result.violations:
@@ -126,10 +141,111 @@ def _cmd_replay(args) -> int:
             "capacity_bytes": result.capacity_bytes,
             "finished_at": result.finished_at,
             "records": [rec.__dict__ for rec in result.records],
+            "samples": [sample_to_dict(s) for s in result.samples],
             "violations": result.violations,
         }
         with open(args.json_out, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=2)
+    return 0 if result.ok else 2
+
+
+def _load_json(path: str):
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _retention_samples(args) -> list:
+    """从回放结果 JSON 或样本文件读入未修剪回放的具名采样。"""
+    data = _load_json(args.samples)
+    return parse_samples(data)
+
+
+def _cmd_retain(args) -> int:
+    try:
+        samples = _retention_samples(args)
+        requirements = parse_requirements(_load_json(args.requirements))
+        result = select_retention(samples, requirements, args.budget)
+    except (ValueError, KeyError) as exc:
+        print(f"留段失败: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"留段：介质预算 {args.budget}B，实际选取 {result.total_bytes}B")
+    print(f"  选取样本号: {', '.join(map(str, result.numbers())) or '（无）'}")
+    for s in result.chosen:
+        print(f"    #{s.number} {s.size}B" + (f" 部件={s.part}" if s.part else ""))
+    for r in requirements:
+        got = result.counts.get(r.name, 0)
+        mark = "✓" if got >= r.min_count else "✗"
+        print(f"  {mark} 要求 {r.name} 需≥{r.min_count}，命中 {got}")
+    if result.missing:
+        print("  原始回放中不存在的见证号（不得充数）：")
+        for name, nums in result.missing.items():
+            print(f"    {name}: {', '.join(map(str, nums))}")
+    if not result.fulfilled:
+        print("  缺证的要求：", file=sys.stderr)
+        for r in result.unmet:
+            print(f"    ✗ {r.name}（需≥{r.min_count}，实有 {result.counts.get(r.name, 0)}）",
+                  file=sys.stderr)
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(result.to_dict(), fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+    return 0 if result.fulfilled else 2
+
+
+def _cmd_cabinet(args) -> int:
+    try:
+        retained = parse_samples(_load_json(args.retained))
+        tickets = parse_tickets(_load_json(args.tickets))
+        conf = parse_confidentiality(_load_json(args.confidentiality))
+        result = run_cabinet(retained, tickets, conf)
+    except (ValueError, KeyError) as exc:
+        print(f"立案失败: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"返修柜：实取留段 {len(retained)} 份，工单 {len(tickets)} 张（按收到顺序）")
+    print(f"  占用校验台顺序: {', '.join(result.bench_order) or '（无）'}")
+    for t in result.served:
+        ev = ", ".join(map(str, result.evidence.get(t.id, [])))
+        print(f"  ✓ 工单 {t.id}（客户 {t.customer}）立案，证据: {ev}")
+    for t in result.unserved:
+        print(f"  ✗ 工单 {t.id}（客户 {t.customer}）让位")
+        print(f"      {result.reasons.get(t.id, '')}")
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(result.to_dict(), fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+    return 0 if not result.unserved else 1
+
+
+def _cmd_audit(args) -> int:
+    try:
+        samples = parse_samples(_load_json(args.samples))
+        requirements = parse_requirements(_load_json(args.requirements))
+        old = _load_json(args.old)
+        result = audit_retention(old, samples, requirements, args.budget)
+    except (ValueError, KeyError) as exc:
+        print(f"复核失败: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"旧留段复核：{len(result.present)} 份仍在回放中，共 {result.total_bytes}B"
+          f" / 预算 {args.budget}B")
+    present_nums = [s.number for s in result.present]
+    print(f"  现存样本号: {', '.join(map(str, present_nums)) or '（无）'}")
+    if result.missing:
+        print(f"  已消失（被覆盖，不得充数）: "
+              f"{', '.join(map(str, result.missing))}")
+    for p in result.problems:
+        print(f"  ✗ {p}")
+    if result.ok:
+        verdict = "可复核" if result.is_minimal is not False else "可复核（但非最省）"
+        print(f"  结论: {verdict}")
+    else:
+        print("  结论: 旧留段不足以复核")
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(result.to_dict(), fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
     return 0 if result.ok else 2
 
 
@@ -176,6 +292,28 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("config")
     p.add_argument("--base-dir", default=".")
     p.set_defaults(func=_cmd_check)
+
+    p = sub.add_parser("retain", help="从未修剪回放的具名采样中选最省字节的留段")
+    p.add_argument("samples", help="回放结果 JSON（replay --json-out）或样本文件")
+    p.add_argument("requirements", help="留段要求 JSON")
+    p.add_argument("--budget", type=int, required=True, help="受限介质字节数（>=0）")
+    p.add_argument("--json-out")
+    p.set_defaults(func=_cmd_retain)
+
+    p = sub.add_parser("cabinet", help="返修柜：按收到顺序让够证工单占用唯一校验台")
+    p.add_argument("retained", help="已取回的留段 JSON")
+    p.add_argument("tickets", help="工单 JSON")
+    p.add_argument("confidentiality", help="保密状态 JSON")
+    p.add_argument("--json-out")
+    p.set_defaults(func=_cmd_cabinet)
+
+    p = sub.add_parser("audit", help="复核旧留段：样本号是否仍真实、是否仍够证")
+    p.add_argument("old", help="旧留段 JSON 或样本号列表")
+    p.add_argument("samples", help="本次未修剪回放 JSON")
+    p.add_argument("requirements", help="留段要求 JSON")
+    p.add_argument("--budget", type=int, required=True)
+    p.add_argument("--json-out")
+    p.set_defaults(func=_cmd_audit)
 
     args = parser.parse_args(argv)
     return args.func(args)

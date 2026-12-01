@@ -1,0 +1,4 @@
+[
+  {"name": "glitch-A", "witnesses": ["a", "b"], "min": 1},
+  {"name": "glitch-B", "witnesses": ["b", "c"], "min": 1}
+]

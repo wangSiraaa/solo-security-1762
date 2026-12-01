@@ -37,16 +37,46 @@
 
 静态峰值是**安全上界**；本地回放给出某条具体事件列的实测峰值，实测永远不超过上界。
 
+## 黑匣子留段与返修柜立案
+
+在原回放之上加一层**可由客户调取**的留段。回放仍用教学用板的完成事件，只是事件可带
+具名采样（`sample`）、字节数（`size`）与所属部件（`part`）。解释器按**完成次序**把
+具名采样记进黑匣子，普通回放照旧完整运行；**只有留段时才使用受限介质**。
+
+**留段选择**（`select_retention`）：结束时车间提交多条"证实这一回故障"的要求，每条
+列出可充作证人的样本号与最低份数。规则：
+
+- 板端只在**未修剪的原始回放**里挑选；已被覆盖的样本号不能充数；
+- 同一采样不能在一条要求里被冒作两个不同证人（重复列出只算一次）；
+- 同一实存采样可同时证明多条要求，各要求按不同样本号独立计数；
+- 选出满足全部要求且**总字节最少**的一组实记录；等重时取样本号排序后**字典序较先**
+  的一组；
+- 介质放不下或证人缺失时报告**缺证的要求**。
+
+**返修柜立案**（`run_cabinet`）：柜员掌握各采样号所属部件的当前保密状态与客户维修
+合同的证据门槛，只用**实际取到（留段内）且该客户可读**的样本。多张够门槛的工单争
+唯一校验台时**按收到顺序占位**，不够门槛的一单让出位置，后面的够证工单先办。支持
+外来工单（`Confidentiality.direct` 可按样本号直接覆盖部件规则）。
+
+**旧留段复核**（`audit_retention`）：用本次未修剪回放核对旧留段的样本号是否仍真实、
+是否仍够证且不超预算；被覆盖的号记为缺失，绝不作数。
+
+工作例：a、b、c 三笔真实完成记录各 2、3、2 字节；要求 `{a,b}` 与 `{b,c}` 各≥1。
+介质 4B 时应取较轻的 `b`（3B）一笔，b 同时证明两条。若 b 本次未完成，两项只能取
+`a,c`（4B）；需见 b 的客户工单便立不了案。恢复 b 实录后独改合同为"必须同时出示 a
+和 b"，只拿到 b 的一单不够证，要让后面只需 b 的工单先办。
+
 ## 目录
 
 ```
-fwstack/            库代码（model/parser/analyzer/deliver/interpreter/cli）
+fwstack/            库代码（model/parser/analyzer/deliver/interpreter/blackbox/cli）
 examples/
   programs/         三份固件描述：基线 / 仅移动开放点的推迟版 / 宽区间版
   boards/           板卡描述：NANO、NANO_P（外设预留）、NANO_F（纯碎片）、MID（紧响应）
+  blackbox/         留段/立案示例：具名事件列、要求、工单、保密表
   events_baseline.json  短事件列
-  demo.py           三幕端到端演示
-tests/              17 个单元测试
+  demo.py           四幕端到端演示
+tests/              41 个单元测试
 ```
 
 ## 快速上手
@@ -66,7 +96,19 @@ python3 -m fwstack.cli check build/cfg.json
 # 本地解释器回放短事件列，取回采样记录
 python3 -m fwstack.cli replay build/cfg.json examples/events_baseline.json --mode SAMPLE
 
-# 一键三幕演示
+# 黑匣子：从回放结果选最省字节的留段（介质 4B）
+python3 -m fwstack.cli retain build/replay.json examples/blackbox/requirements.json \
+    --budget 4 --json-out build/retained.json
+
+# 返修柜：只用可读且实取的样本立案，按收到顺序占台
+python3 -m fwstack.cli cabinet build/retained.json examples/blackbox/tickets.json \
+    examples/blackbox/confidentiality.json
+
+# 复核旧留段：被覆盖的样本号不得充数
+python3 -m fwstack.cli audit build/retained.json build/replay.json \
+    examples/blackbox/requirements.json --budget 4
+
+# 一键四幕演示
 python3 examples/demo.py
 
 # 测试
@@ -83,6 +125,8 @@ python3 -m unittest discover -s tests
 3. **恢复程序、仅给新外设留内存**：同一固件放到 NANO_P，响应承诺不变；共享栈仍
    放得下，隔离栈因保留区碎片放不下，缺口精确到栈区与空闲块尺寸。NANO_F 进一步
    演示“空闲总量够却纯因碎片失败”。
+4. **黑匣子留段与返修柜**：同一回放记录具名完成事件，受限介质 4B 下选最省字节的
+   `b`；客户工单需见 b 且保密表允许即可立案；b 缺失时报告缺证、被覆盖号不充数。
 
 ## 描述文件文法（节选）
 

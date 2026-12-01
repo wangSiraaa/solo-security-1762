@@ -5,6 +5,16 @@ import tempfile
 import unittest
 
 from fwstack.analyzer import analyze
+from fwstack.blackbox import (
+    Confidentiality,
+    Requirement,
+    Sample,
+    Ticket,
+    audit_retention,
+    parse_samples,
+    run_cabinet,
+    select_retention,
+)
 from fwstack.deliver import build_config, load_config, save_config, verify_fingerprints
 from fwstack.interpreter import ReplayError, replay
 from fwstack.model import ISOLATED, SHARED
@@ -211,6 +221,208 @@ class ReplaySemanticsTests(unittest.TestCase):
         rep = replay(cfg, events, mode="SAMPLE", base_dir=ROOT)
         self.assertFalse(rep.ok)
         self.assertTrue(any("超过最晚响应" in v for v in rep.violations))
+
+
+class NamedReplayTests(unittest.TestCase):
+    """回放按完成次序记录具名采样，供留段/立案引用。"""
+
+    def setUp(self):
+        self.cfg = build_config(
+            analyze(parse_program_file(PROG), board("NANO")), SHARED
+        )
+
+    def test_samples_recorded_in_completion_order(self):
+        events = [
+            {"at": 1000, "level": "low",  "sample": "a", "size": 2},
+            {"at": 1500, "level": "high", "sample": "b", "size": 3},
+            {"at": 1900, "level": "high", "sample": "c", "size": 2},
+        ]
+        rep = replay(self.cfg, events, mode="SAMPLE", base_dir=ROOT)
+        self.assertTrue(rep.ok, rep.violations)
+        # 完成次序：high#b(1730) 先于 low#a(1910) 先于 high#c(2110)
+        self.assertEqual([s.number for s in rep.samples], ["b", "a", "c"])
+        self.assertEqual([s.seq for s in rep.samples], [0, 1, 2])
+        self.assertEqual({s.number: s.size for s in rep.samples},
+                         {"a": 2, "b": 3, "c": 2})
+
+    def test_unnamed_events_not_recorded(self):
+        rep = replay(self.cfg, [{"at": 1000, "level": "low"}],
+                     mode="SAMPLE", base_dir=ROOT)
+        self.assertEqual(rep.samples, [])
+
+    def test_duplicate_sample_numbers_rejected(self):
+        events = [
+            {"at": 1000, "level": "low",  "sample": "a", "size": 2},
+            {"at": 1500, "level": "high", "sample": "a", "size": 3},
+        ]
+        with self.assertRaises(ReplayError):
+            replay(self.cfg, events, mode="SAMPLE", base_dir=ROOT)
+
+    def test_negative_size_rejected(self):
+        events = [{"at": 1000, "level": "low", "sample": "a", "size": -1}]
+        with self.assertRaises(ReplayError):
+            replay(self.cfg, events, mode="SAMPLE", base_dir=ROOT)
+
+
+class RetentionTests(unittest.TestCase):
+    """留段选择：最省字节、等重取字典序较先、缺证报告、覆盖号不充数。"""
+
+    def setUp(self):
+        self.a = Sample("a", 2)
+        self.b = Sample("b", 3)
+        self.c = Sample("c", 2)
+        self.reqs = [
+            Requirement("glitch-A", ("a", "b"), 1),
+            Requirement("glitch-B", ("b", "c"), 1),
+        ]
+
+    def test_worked_example_picks_lightest_shared_witness(self):
+        # 介质 4B：{a,b} 与 {b,c} 各需≥1；b 同时证明两条，且 3B < a+c=4B
+        res = select_retention([self.a, self.b, self.c], self.reqs, 4)
+        self.assertTrue(res.fulfilled)
+        self.assertEqual(res.numbers(), ["b"])
+        self.assertEqual(res.total_bytes, 3)
+
+    def test_falls_back_to_two_witnesses_when_b_missing(self):
+        # b 未完成：只剩 a,c，二者合起来 4B 仍可达标
+        res = select_retention([self.a, self.c], self.reqs, 4)
+        self.assertTrue(res.fulfilled)
+        self.assertEqual(set(res.numbers()), {"a", "c"})
+        self.assertEqual(res.missing, {"glitch-A": ["b"], "glitch-B": ["b"]})
+
+    def test_budget_too_small_reports_unmet(self):
+        res = select_retention([self.a, self.c], self.reqs, 3)
+        self.assertFalse(res.fulfilled)
+        self.assertEqual(len(res.unmet), 1)
+        self.assertEqual(res.unmet[0].name, "glitch-B")
+
+    def test_same_sample_not_two_witnesses_of_one_requirement(self):
+        r = Requirement("R", ("a", "a"), 2)        # 重复列出只算一个证人
+        self.assertEqual(r.witnesses, ("a",))
+        res = select_retention([Sample("a", 1)], [r], 10)
+        self.assertFalse(res.fulfilled)
+
+    def test_one_sample_proves_multiple_requirements(self):
+        r1, r2 = Requirement("X", ("a",), 1), Requirement("Y", ("a",), 1)
+        res = select_retention([Sample("a", 5)], [r1, r2], 10)
+        self.assertTrue(res.fulfilled)
+        self.assertEqual(res.numbers(), ["a"])
+
+    def test_tie_break_prefers_earlier_sorted_numbers(self):
+        samples = [Sample(3, 2), Sample(2, 2), Sample(1, 2)]
+        res = select_retention(samples, [Requirement("T", (1, 2, 3), 2)], 10)
+        # 等重 (2+2) 的两组里取字典序较先的 [1,2]，而非 [2,3]
+        self.assertEqual(res.numbers(), [1, 2])
+
+    def test_zero_budget_allows_free_samples(self):
+        res = select_retention([Sample("a", 0)], [Requirement("Z", ("a",), 1)], 0)
+        self.assertTrue(res.fulfilled)
+        self.assertEqual(res.total_bytes, 0)
+
+    def test_non_witness_samples_never_selected(self):
+        res = select_retention([Sample("a", 1), Sample("x", 1)],
+                               [Requirement("Z", ("a",), 1)], 10)
+        self.assertEqual(res.numbers(), ["a"])
+
+    def test_negative_budget_rejected(self):
+        with self.assertRaises(ValueError):
+            select_retention([self.a], self.reqs, -1)
+
+    def test_parse_samples_accepts_retention_output(self):
+        res = select_retention([self.a, self.b, self.c], self.reqs, 4)
+        parsed = parse_samples(res.to_dict())
+        self.assertEqual([s.number for s in parsed], ["b"])
+
+
+class CabinetTests(unittest.TestCase):
+    """返修柜：仅用可取到且可读的样本立案；按收到顺序占台，不够的让位。"""
+
+    def setUp(self):
+        self.conf = Confidentiality(
+            part_of={"a": "adc", "b": "adc", "c": "dac"},
+            allowed={"adc": {"ACME", "BETA"}, "dac": {"ACME"}},
+        )
+
+    def test_readable_b_opens_case(self):
+        retained = [Sample("b", 3, "adc")]
+        ticket = Ticket("W-100", "ACME", 0, (Requirement("glitch", ("b",), 1),))
+        res = run_cabinet(retained, [ticket], self.conf)
+        self.assertEqual(res.bench_order, ["W-100"])
+        self.assertEqual(res.evidence["W-100"], ["b"])
+
+    def test_missing_witness_denies_case(self):
+        # b 未完成：留段里只有 a,c，客户需要 b -> 立不了案
+        retained = [Sample("a", 2, "adc"), Sample("c", 2, "dac")]
+        ticket = Ticket("W-100", "ACME", 0, (Requirement("glitch", ("b",), 1),))
+        res = run_cabinet(retained, [ticket], self.conf)
+        self.assertEqual(res.served, [])
+        self.assertIn("未取到", res.reasons["W-100"])
+
+    def test_confidentiality_blocks_unreadable_sample(self):
+        # b 在留段里，但 dac 部件的 c 才是见证；BETA 只读 adc
+        retained = [Sample("b", 3, "adc"), Sample("c", 2, "dac")]
+        ticket = Ticket("W-9", "BETA", 0, (Requirement("glitch", ("c",), 1),))
+        res = run_cabinet(retained, [ticket], self.conf)
+        self.assertEqual(res.served, [])
+        self.assertIn("不可读", res.reasons["W-9"])
+
+    def test_inadequate_ticket_yields_to_next(self):
+        # a+b 同时出示的门槛只有 b 满足不了；后面的 BETA 只需 b，先办
+        retained = [Sample("b", 3, "adc")]
+        strict = Ticket("W-100", "ACME", 0,
+                        (Requirement("glitch", ("a", "b"), 2),))
+        relaxed = Ticket("W-200", "BETA", 1,
+                         (Requirement("glitch", ("b",), 1),))
+        res = run_cabinet(retained, [strict, relaxed], self.conf)
+        self.assertEqual(res.bench_order, ["W-200"])
+        self.assertIn("W-100", [t.id for t in res.unserved])
+
+    def test_arrival_order_decides_among_equals(self):
+        retained = [Sample("b", 3, "adc")]
+        late = Ticket("W-late", "ACME", 5, (Requirement("g", ("b",), 1),))
+        early = Ticket("W-early", "BETA", 1, (Requirement("g", ("b",), 1),))
+        res = run_cabinet(retained, [late, early], self.conf)
+        self.assertEqual(res.bench_order, ["W-early", "W-late"])
+
+
+class AuditTests(unittest.TestCase):
+    """旧留段复核：被覆盖的样本号不能充数，仍够证且不超预算才算可复核。"""
+
+    def setUp(self):
+        self.a = Sample("a", 2)
+        self.b = Sample("b", 3)
+        self.c = Sample("c", 2)
+        self.reqs = [
+            Requirement("glitch-A", ("a", "b"), 1),
+            Requirement("glitch-B", ("b", "c"), 1),
+        ]
+
+    def test_valid_old_segment_audits_clean(self):
+        res = audit_retention(["b"], [self.a, self.b, self.c], self.reqs, 4)
+        self.assertTrue(res.ok, res.problems)
+        self.assertTrue(res.is_minimal)
+
+    def test_covered_numbers_cannot_fill(self):
+        # 旧留段引用 a,c，但本次回放只有 b（a,c 已被覆盖）
+        res = audit_retention(["a", "c"], [self.b], self.reqs, 4)
+        self.assertFalse(res.ok)
+        self.assertEqual(set(res.missing), {"a", "c"})
+        self.assertTrue(any("被覆盖" in p for p in res.problems))
+
+    def test_over_budget_flagged(self):
+        res = audit_retention(["a", "b", "c"], [self.a, self.b, self.c], self.reqs, 2)
+        self.assertFalse(res.ok)
+        self.assertTrue(res.over_budget)
+
+    def test_duplicate_number_flagged(self):
+        res = audit_retention(["b", "b"], [self.a, self.b, self.c], self.reqs, 4)
+        self.assertFalse(res.ok)
+        self.assertTrue(any("重复" in p for p in res.problems))
+
+    def test_dict_old_segment(self):
+        old = {"chosen_numbers": ["b"]}
+        res = audit_retention(old, [self.a, self.b, self.c], self.reqs, 4)
+        self.assertTrue(res.ok, res.problems)
 
 
 if __name__ == "__main__":

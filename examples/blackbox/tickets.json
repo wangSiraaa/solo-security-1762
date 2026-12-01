@@ -1,0 +1,12 @@
+{
+  "tickets": [
+    {
+      "id": "W-100",
+      "customer": "ACME",
+      "order": 0,
+      "requirements": [
+        {"name": "glitch", "witnesses": ["b"], "min": 1}
+      ]
+    }
+  ]
+}

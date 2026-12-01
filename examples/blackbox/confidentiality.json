@@ -1,0 +1,7 @@
+{
+  "part_of": {"a": "adc", "b": "adc", "c": "dac"},
+  "allowed": {
+    "adc": ["ACME"],
+    "dac": ["ACME"]
+  }
+}

@@ -1,0 +1,11 @@
+[
+  {
+    "at": 1000, "level": "low",  "sample": "a", "size": 2, "part": "adc"
+  },
+  {
+    "at": 1500, "level": "high", "sample": "b", "size": 3, "part": "adc"
+  },
+  {
+    "at": 1900, "level": "high", "sample": "c", "size": 2, "part": "dac"
+  }
+]

@@ -14,6 +14,15 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fwstack.analyzer import analyze
+from fwstack.blackbox import (
+    Confidentiality,
+    Requirement,
+    Sample,
+    Ticket,
+    audit_retention,
+    run_cabinet,
+    select_retention,
+)
 from fwstack.deliver import build_config, save_config, verify_fingerprints
 from fwstack.interpreter import ReplayError, replay
 from fwstack.model import ISOLATED, SHARED
@@ -133,8 +142,65 @@ def act_three() -> None:
         print("隔离栈的具体缺口已在上方列出：总量够但被保留区切碎，无法同时容纳两个栈区。")
 
 
+def act_blackbox(cfg: dict) -> None:
+    hr("幕四：黑匣子留段 + 返修柜立案（同一回放的完成事件，受限介质）")
+    events = [
+        {"at": 1000, "level": "low",  "sample": "a", "size": 2, "part": "adc"},
+        {"at": 1500, "level": "high", "sample": "b", "size": 3, "part": "adc"},
+        {"at": 1900, "level": "high", "sample": "c", "size": 2, "part": "dac"},
+    ]
+    reqs = [
+        Requirement("glitch-A", ("a", "b"), 1),
+        Requirement("glitch-B", ("b", "c"), 1),
+    ]
+    conf = Confidentiality(
+        part_of={"a": "adc", "b": "adc", "c": "dac"},
+        allowed={"adc": {"ACME"}, "dac": {"ACME"}},
+    )
+
+    # ---- 完整回放：a,b,c 都完成 ----
+    rep = replay(cfg, events, mode="SAMPLE", base_dir=ROOT)
+    print(f"回放完成次序的具名采样: "
+          f"{[(s.number, s.size) for s in rep.samples]}")
+    res = select_retention(rep.samples, reqs, budget=4)
+    print(f"介质 4B：最省留段 = {res.numbers()}（{res.total_bytes}B）"
+          f"  {'满足全部要求' if res.fulfilled else '缺证'}")
+
+    ticket = Ticket("W-100", "ACME", 0, (Requirement("glitch", ("b",), 1),))
+    cab = run_cabinet(res.chosen, [ticket], conf)
+    print(f"客户工单 W-100 需见 b；保密表允许 -> 校验台: {cab.bench_order}"
+          f"，证据 {cab.evidence.get('W-100')}")
+
+    # ---- b 在这次回放未完成：只能取 a,c；需要 b 的工单立不了案 ----
+    events_no_b = [e for e in events if e["sample"] != "b"]
+    rep2 = replay(cfg, events_no_b, mode="SAMPLE", base_dir=ROOT)
+    res2 = select_retention(rep2.samples, reqs, budget=4)
+    print(f"\n若 b 未完成：留段 = {res2.numbers()}（{res2.total_bytes}B），"
+          f"b 缺失 {res2.missing}")
+    cab2 = run_cabinet(res2.chosen, [ticket], conf)
+    print(f"  工单 W-100 立案: {cab2.bench_order or '失败'}  "
+          f"{cab2.reasons.get('W-100', '')}")
+
+    # ---- 恢复 b 的实录；客户合同改为必须同时出示 a 和 b ----
+    strict = Ticket("W-100", "ACME", 0,
+                    (Requirement("glitch", ("a", "b"), 2),))
+    other = Ticket("W-200", "ACME", 1, (Requirement("glitch", ("b",), 1),))
+    cab3 = run_cabinet(res.chosen, [strict, other], conf)
+    print(f"\n恢复 b 后合同改为必须同时出示 a+b：够证的工单先办 -> 校验台 "
+          f"{cab3.bench_order}")
+    print(f"  W-100: {cab3.reasons.get('W-100', '')}")
+
+    # ---- 旧留段复核：被覆盖的样本号不能充数 ----
+    # 旧留段记录里含 b，但本次回放 b 未完成（已被覆盖）-> 不得充数
+    old_audit = audit_retention(["b"], rep2.samples, reqs, budget=4)
+    print(f"\n旧留段 {{b}} 对 b 缺失的回放复核: "
+          f"{'可复核' if old_audit.ok else '不可复核'}"
+          f"（被覆盖: {old_audit.missing or '无'}）")
+
+
 if __name__ == "__main__":
     cfg = act_one()
     act_two(cfg)
     act_three()
+    act_blackbox(cfg)
     hr("演示结束")

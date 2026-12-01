@@ -13,6 +13,11 @@ from .deliver import verify_fingerprints
 from .model import HIGH, LOW, LEVELS, Function, Program
 from .parser import parse_board_file, parse_program_file
 
+try:                              # 黑匣子采样记录（避免任何循环导入）
+    from .blackbox import Sample
+except Exception:                 # pragma: no cover - 仅在极端裁剪环境下兜底
+    Sample = None
+
 _PRIORITY = {HIGH: 1, LOW: 0}
 
 
@@ -34,6 +39,9 @@ class Event:
     at: int
     level: str
     seq: int
+    sample: str | None = None      # 完成时记入黑匣子的具名采样号；None=不记名
+    size: int = 0                  # 该采样占用的字节数（留段预算据此计账）
+    part: str | None = None        # 采样所属部件（返修柜查保密状态用）
 
 
 @dataclass
@@ -46,6 +54,9 @@ class EventRecord:
     latency: int | None = None
     response: int | None = None
     state: str = "arrived"                   # arrived / served / deferred_overflow
+    sample: str | None = None                # 具名采样号（完成时才有意义）
+    size: int = 0
+    part: str | None = None
 
 
 @dataclass
@@ -59,6 +70,7 @@ class ReplayResult:
     finished_at: int
     records: list[EventRecord]
     violations: list[str] = field(default_factory=list)
+    samples: list = field(default_factory=list)   # 按完成次序的具名采样（blackbox.Sample）
 
 
 def _load_sources(cfg: dict, base_dir: str):
@@ -86,10 +98,15 @@ class _VM:
         self.stacks: dict[str, list[Frame]] = {"fg": [], HIGH: [], LOW: []}
         self.queued: dict[str, Event | None] = {HIGH: None, LOW: None}
         self._active_events: list[int] = []
-        self.records = {e.seq: EventRecord(e.seq, e.level, e.at) for e in self.events}
+        self.records = {
+            e.seq: EventRecord(e.seq, e.level, e.at,
+                               sample=e.sample, size=e.size, part=e.part)
+            for e in self.events
+        }
         self.peak = 0
         self.overflow = False
         self.capacity = sum(r["size"] for r in cfg["memory_layout"])
+        self.samples: list = []                            # 完成次序的具名采样
 
     # -- 栈记账 --------------------------------------------------------------
     def _depth(self) -> int:
@@ -160,6 +177,11 @@ class _VM:
         rec.finished = self.t
         rec.response = self.t - rec.arrival
         rec.state = "served"
+        # 完成事件按完成次序记入黑匣子；只有具名采样才可被留段/立案引用。
+        if rec.sample is not None and Sample is not None:
+            self.samples.append(
+                Sample(rec.sample, rec.size, rec.part, len(self.samples))
+            )
         # 处理函数帧已在 _run 退出时弹出；防御式清空残留
         self.stacks[level].clear()
         self.ctx = LOW if self.stacks[LOW] else "fg"
@@ -269,6 +291,7 @@ class _VM:
             finished_at=self.t,
             records=sorted(self.records.values(), key=lambda r: r.seq),
             violations=violations,
+            samples=list(self.samples),
         )
 
     def _violations(self) -> list[str]:
@@ -293,11 +316,16 @@ def replay(cfg: dict, event_list: list[dict], mode: str | None = None,
     mode = mode or next(iter(cfg["modes"]))
     if mode not in cfg["modes"]:
         raise ReplayError(f"配置中没有模式 {mode!r}，可选 {sorted(cfg['modes'])}")
-    events = [Event(at=int(e["at"]), level=e["level"], seq=i)
+    events = [Event(at=int(e["at"]), level=e["level"], seq=i,
+                    sample=e.get("sample"),
+                    size=int(e.get("size", e.get("bytes", 0))),
+                    part=e.get("part"))
               for i, e in enumerate(event_list)]
     for ev in events:
         if ev.level not in LEVELS:
             raise ReplayError(f"事件等级 {ev.level!r} 非法")
+        if ev.size < 0:
+            raise ReplayError(f"事件 #{ev.seq} 的采样字节数不能为负：{ev.size}")
         if not 0 <= ev.at < board.sample_period:
             raise ReplayError(
                 f"事件 #{ev.seq} 到达 {ev.at}us 超出采样周期 [0,{board.sample_period})"
@@ -309,4 +337,9 @@ def replay(cfg: dict, event_list: list[dict], mode: str | None = None,
             raise ReplayError(
                 f"{lvl} 事件 {n} 个超过交付承诺的每周期 {bound} 个；该事件列不在保证范围内"
             )
+    named = [e.sample for e in events if e.sample is not None]
+    if len(set(named)) != len(named):
+        raise ReplayError(
+            "事件列出现重复的采样号：同一采样不能在原始回放中占用两个完成记录"
+        )
     return _VM(prog, board, cfg, mode, events).run()
